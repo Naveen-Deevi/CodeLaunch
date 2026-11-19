@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { generateObject } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
-import { sanitizeReturnType } from "@/lib/judge";
+import { sanitizeReturnType, sanitizeParameterType } from "@/lib/judge";
 
 // ─── Zod Schema ───────────────────────────────────────────────────────────────
 
@@ -159,6 +159,158 @@ export async function POST(req: Request) {
       );
     }
 
+    const finetunedUrl = process.env.FINETUNED_MODEL_URL || "http://127.0.0.1:11435/api/generate";
+
+    // ── 1. Priority: Use the fine-tuned MLX Qwen model if available ───────────
+    if (problemText?.trim() && finetunedUrl) {
+      try {
+        const ftRes = await fetch(finetunedUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: problemText,
+            max_tokens: 1536,
+          }),
+          signal: AbortSignal.timeout(20000),
+        });
+
+        if (ftRes.ok) {
+          const ftData = await ftRes.json();
+          let rawText = (ftData.response || "").trim();
+
+          // Strip markdown code fences if wrapped
+          const jsonMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+          if (jsonMatch) {
+            rawText = jsonMatch[1].trim();
+          } else {
+            if (rawText.startsWith("```json")) rawText = rawText.slice(7);
+            if (rawText.startsWith("```")) rawText = rawText.slice(3);
+            if (rawText.endsWith("```")) rawText = rawText.slice(0, -3);
+          }
+
+          const parsed = JSON.parse(rawText.trim());
+
+          if (parsed?.signature?.function_name) {
+            const fnName = parsed.signature.function_name;
+            const rawParams = parsed.signature.params || [];
+            const parameters = rawParams.map((p: any) => ({
+              name: p.name,
+              type: sanitizeParameterType(p.type),
+            }));
+
+            // 1. Try extracting exact official examples directly from problemText (ground truth)
+            const textExamples: Array<{ input: string; output: string; explanation?: string }> = [];
+            const exampleBlocks = problemText.split(/(?=example\s*\d+:?)/i);
+            for (const block of exampleBlocks) {
+              if (!/example\s*\d+:?/i.test(block)) continue;
+              const inputMatch = block.match(/input:?\s*([^\n]+)/i);
+              const outputMatch = block.match(/output:?\s*([^\n]+)/i);
+              const expMatch = block.match(/explanation:?\s*([^\n]+)/i);
+              if (inputMatch && outputMatch) {
+                textExamples.push({
+                  input: inputMatch[1].trim(),
+                  output: outputMatch[1].trim(),
+                  explanation: expMatch ? expMatch[1].trim() : undefined,
+                });
+              }
+            }
+
+            // 2. Format model-generated example_tests
+            const modelExamples = (parsed.example_tests || []).map((t: any) => {
+              let formattedInput = "";
+              if (t.input && typeof t.input === "object" && !Array.isArray(t.input)) {
+                formattedInput = Object.entries(t.input)
+                  .map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
+                  .join(", ");
+              } else {
+                formattedInput = typeof t.input === "string" ? t.input : JSON.stringify(t.input);
+              }
+              return {
+                input: formattedInput,
+                output: typeof t.expected === "string" ? t.expected : JSON.stringify(t.expected),
+                explanation: t.explanation,
+              };
+            });
+
+            // Use the text's verbatim official examples if present; otherwise fall back to model examples
+            const examples = textExamples.length > 0 ? textExamples : modelExamples;
+
+            const returnType = sanitizeReturnType(
+              parsed.signature.return_type || "void",
+              examples
+            );
+
+            const functionSignature = {
+              name: fnName,
+              parameters,
+              returnType,
+            };
+
+            const lines = problemText.trim().split("\n").map((l) => l.trim()).filter(Boolean);
+            let title = "";
+            const titleMatch = problemText.match(/problem\s+title:\s*([^\n]+)/i);
+            if (titleMatch && titleMatch[1]?.trim()) {
+              title = titleMatch[1].trim();
+            } else if (
+              lines.length > 0 &&
+              lines[0].length < 80 &&
+              !lines[0].toLowerCase().startsWith("given") &&
+              !lines[0].toLowerCase().startsWith("example") &&
+              !lines[0].toLowerCase().startsWith("input") &&
+              !lines[0].toLowerCase().startsWith("problem description")
+            ) {
+              title = lines[0].replace(/^#+\s*/, "").replace(/^\d+\.\s*/, "");
+            } else {
+              title = fnName.replace(/([A-Z])/g, " $1").replace(/^./, (str) => str.toUpperCase()).trim();
+            }
+
+            const constraints: string[] = [];
+            const constraintsMatch = problemText.match(/constraints?:?([\s\S]*?)(?:$|sample\s+input|example|\n\s*\n\s*[A-Z][a-z]+:)/i);
+            if (constraintsMatch) {
+              const cLines = constraintsMatch[1].split("\n");
+              for (const cl of cLines) {
+                const cleaned = cl.replace(/^[-*•]\s*/, "").trim();
+                if (
+                  cleaned &&
+                  !cleaned.toLowerCase().startsWith("example") &&
+                  !cleaned.toLowerCase().startsWith("sample input") &&
+                  !cleaned.toLowerCase().startsWith("sample output") &&
+                  cleaned.length < 150
+                ) {
+                  constraints.push(cleaned);
+                }
+              }
+            }
+
+            // Clean description: strip redundant repeated headers and sample I/O blocks
+            let description = problemText.trim();
+            description = description.replace(/^(?:problem\s+title:\s*[^\n]+\n+)?(?:problem\s+description:\s*\n+)?/i, "");
+            const cutoffMatch = description.search(/\n\s*(?:sample\s+input|example\s+\d+|constraints?:)/i);
+            if (cutoffMatch !== -1) {
+              description = description.slice(0, cutoffMatch).trim();
+            }
+            const starterCode = {
+              java: generateJavaBoilerplate(functionSignature),
+              python: generatePythonBoilerplate(functionSignature),
+              c: generateCBoilerplate(functionSignature),
+            };
+
+            return NextResponse.json({
+              title,
+              description,
+              constraints,
+              examples,
+              functionSignature,
+              starterCode,
+            });
+          }
+        }
+      } catch (ftErr: any) {
+        console.warn("Fine-tuned model parsing skipped/failed, using fallback:", ftErr?.message ?? ftErr);
+      }
+    }
+
+    // ── 2. Fallback: Local Ollama / Base Model ─────────────────────────────────
     let ollamaBaseUrl = process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434/v1";
     if (ollamaBaseUrl.endsWith("/api")) {
       ollamaBaseUrl = ollamaBaseUrl.replace("/api", "/v1");

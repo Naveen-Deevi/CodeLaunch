@@ -91,7 +91,32 @@ export function areOutputsEqual(actual: string, expected: string): boolean {
   // 6. Case-insensitive boolean comparison ("true" vs "True")
   if (compactA.toLowerCase() === compactB.toLowerCase()) return true;
 
+  // 7. Tokenized array/sequence comparison: Handles space-separated strings vs brackets e.g. "0 1" vs "[0, 1]" or "[0,1]"
+  const tokensA = cleanActual.replace(/[\[\]]/g, "").split(/[\s,]+/).filter(Boolean);
+  const tokensB = cleanExpected.replace(/[\[\]]/g, "").split(/[\s,]+/).filter(Boolean);
+  if (tokensA.length > 0 && tokensA.length === tokensB.length) {
+    const allMatch = tokensA.every((tok, idx) => tok.toLowerCase() === tokensB[idx].toLowerCase());
+    if (allMatch) return true;
+  }
+
   return false;
+}
+
+/**
+ * Sanitizes and normalizes parameter types into language-agnostic types (e.g. List[int] -> int[])
+ */
+export function sanitizeParameterType(t: string): string {
+  const s = (t || "").trim();
+  if (/^List\[int\]$/i.test(s) || /^list<int>/i.test(s) || /^integer\[\]$/i.test(s)) return "int[]";
+  if (/^List\[str\]$/i.test(s) || /^List\[string\]$/i.test(s) || /^list<string>/i.test(s)) return "string[]";
+  if (/^List\[float\]$/i.test(s) || /^list<double>/i.test(s)) return "double[]";
+  if (/^List\[bool\]$/i.test(s) || /^list<boolean>/i.test(s)) return "boolean[]";
+  if (/^List\[List\[int\]\]$/i.test(s) || /^list<list<int>>/i.test(s)) return "int[][]";
+  if (/^number\[\]$/i.test(s)) return "int[]";
+  if (/^number$/i.test(s) || /^integer$/i.test(s)) return "int";
+  if (/^str$/i.test(s)) return "string";
+  if (/^bool$/i.test(s)) return "boolean";
+  return s;
 }
 
 /**

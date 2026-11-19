@@ -21,7 +21,7 @@ import {
 import { useProblemStore, ProblemData } from "@/store/useProblemStore";
 import { useRouter } from "next/navigation";
 import { UserButton } from "@clerk/nextjs";
-import { areOutputsEqual, sanitizeReturnType } from "@/lib/judge";
+import { areOutputsEqual, sanitizeReturnType, sanitizeParameterType } from "@/lib/judge";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -156,7 +156,7 @@ function ProblemDescription({ problem }: { problem: ProblemData }) {
           </h2>
           <div className="bg-black/30 border border-white/6 rounded-md p-3 font-mono text-xs text-blue-300">
             {sanitizeReturnType(problem.functionSignature.returnType, problem.examples)} {problem.functionSignature.name}(
-            {problem.functionSignature.parameters.map((p) => `${p.type} ${p.name}`).join(", ")}
+            {problem.functionSignature.parameters.map((p) => `${sanitizeParameterType(p.type)} ${p.name}`).join(", ")}
             )
           </div>
         </div>
@@ -188,6 +188,72 @@ function markdownToHtml(md: string): string {
     .replace(/(<\/[hupol][^>]*>)<\/p>/g, "$1");
 }
 
+// Formats LLM AI text (which often comes as run-on or unformatted blocks) into clean, structured HTML
+function formatAiAnalysisHtml(raw: string): string {
+  if (!raw) return "";
+
+  // 1. Break up run-on headings & numbered lists if glued to previous sentences
+  let text = raw
+    .replace(/([.!?])\s*(\d+\.\s+\*\*)/g, "$1\n\n$2")
+    .replace(/([.!?])\s*([0-9]+\.\s+[A-Za-z])/g, "$1\n\n$2")
+    .replace(/([.!?])\s*-\s*\*\*/g, "$1\n\n- **")
+    .replace(/:\s*-\s*\*\*/g, ":\n\n- **")
+    .replace(/(\*\*:\s*)-\s*\*\*/g, "$1\n\n- **")
+    .replace(/(\*\*)\s+-\s+\*\*/g, "$1\n\n- **")
+    .replace(/([.!?])\s*(###?\s+)/g, "$1\n\n$2");
+
+  // 2. Escape HTML
+  text = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  // 3. Fenced code blocks
+  text = text.replace(/```([\w]*)\n([\s\S]*?)```/g, (_, __, code) => {
+    return `<div class="my-2 rounded bg-black/60 border border-white/10 p-2.5 font-mono text-[11px] text-blue-200 overflow-x-auto whitespace-pre"><pre><code>${code.trim()}</code></pre></div>`;
+  });
+
+  // 4. Inline code
+  text = text.replace(/`([^`]+)`/g, "<code class=\"px-1.5 py-0.5 rounded bg-white/10 text-emerald-300 font-mono text-[11px]\">$1</code>");
+
+  // 5. Headings
+  text = text.replace(/^###\s*(.+)$/gm, "<div class=\"text-xs font-bold text-emerald-400 mt-3 mb-1 uppercase tracking-wider\">$1</div>");
+  text = text.replace(/^##\s*(.+)$/gm, "<div class=\"text-xs font-bold text-white mt-3 mb-1 uppercase tracking-wider\">$1</div>");
+
+  // 6. Bold items
+  text = text.replace(/\*\*(.+?)\*\*/g, "<strong class=\"text-white font-semibold\">$1</strong>");
+
+  // 7. Split into blocks and render lists & paragraphs cleanly
+  const blocks = text.split(/\n{2,}/);
+  const htmlBlocks = blocks.map((block) => {
+    const trimmed = block.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("<div class=\"my-2 rounded") || trimmed.startsWith("<div class=\"text-xs font-bold")) {
+      return trimmed;
+    }
+
+    // Bullet list block
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      const items = trimmed.split(/\n[-*]\s+/).filter(Boolean);
+      return `<ul class="space-y-1.5 my-1.5 ml-1">${items
+        .map((it) => `<li class="flex items-start space-x-2 text-gray-300"><span class="text-emerald-400 shrink-0 mt-0.5">•</span><span>${it.replace(/^[-*]\s+/, "")}</span></li>`)
+        .join("")}</ul>`;
+    }
+
+    // Numbered item block (e.g. 1. **Title**: ...)
+    if (/^\d+\.\s+/.test(trimmed)) {
+      return `<div class="my-2 p-2.5 rounded bg-white/[0.03] border border-white/5 space-y-1">${trimmed.replace(
+        /^(\d+\.\s+)/,
+        "<span class=\"inline-block px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold mr-1.5\">$1</span>"
+      )}</div>`;
+    }
+
+    return `<p class="my-1.5 leading-relaxed text-gray-300">${trimmed.replace(/\n/g, "<br/>")}</p>`;
+  });
+
+  return htmlBlocks.join("");
+}
+
 // ─── Console / Results Panel ──────────────────────────────────────────────────
 
 interface ConsolePanelProps {
@@ -195,10 +261,13 @@ interface ConsolePanelProps {
   activeTab: "testcases" | "result";
   setActiveTab: (t: "testcases" | "result") => void;
   isRunning: boolean;
-    runResult: SubmitResult | null;
-    onExplain: () => void;
+  runResult: SubmitResult | null;
+  onExplain: () => void;
   explanation: string | null;
   isExplaining: boolean;
+  onFeedback: () => void;
+  feedback: string | null;
+  isGettingFeedback: boolean;
 }
 
 function ConsolePanel({
@@ -206,10 +275,13 @@ function ConsolePanel({
   activeTab,
   setActiveTab,
   isRunning,
-    runResult,
-    onExplain,
+  runResult,
+  onExplain,
   explanation,
   isExplaining,
+  onFeedback,
+  feedback,
+  isGettingFeedback,
 }: ConsolePanelProps) {
   return (
     <div className="h-full flex flex-col bg-[#13151a]">
@@ -291,7 +363,7 @@ function ConsolePanel({
                   {runResult.verdict === "Accepted"
                     ? <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
                     : <XCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />}
-                  <div>
+                  <div className="flex-1">
                     <div className={`text-base font-bold ${
                       runResult.verdict === "Accepted" ? "text-emerald-400" : "text-red-400"
                     }`}>
@@ -302,7 +374,40 @@ function ConsolePanel({
                       {runResult.time && ` · Runtime: ${runResult.time}s`}
                     </div>
                   </div>
+
+                  {/* AI Feedback & Optimization Button on Accepted */}
+                  {runResult.verdict === "Accepted" && (
+                    <button
+                      onClick={onFeedback}
+                      disabled={isGettingFeedback}
+                      className="flex items-center space-x-1.5 text-xs px-3 py-1.5 rounded-md border border-emerald-700/60 bg-emerald-950/50 text-emerald-300 hover:text-white hover:bg-emerald-900/50 hover:border-emerald-500 transition-colors shrink-0 disabled:opacity-50"
+                      title="Analyze complexity and learn how to optimize"
+                    >
+                      {isGettingFeedback ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                      )}
+                      <span>{isGettingFeedback ? "Analyzing Code…" : "AI Feedback & Optimization"}</span>
+                    </button>
+                  )}
                 </div>
+
+                {/* AI Feedback card */}
+                {feedback && (
+                  <div className="bg-gradient-to-b from-emerald-950/25 to-black/40 border border-emerald-800/40 rounded-md p-3.5 text-xs text-gray-200 space-y-2">
+                    <div className="flex items-center space-x-1.5 text-emerald-400 font-semibold uppercase tracking-wider text-[11px] pb-1 border-b border-emerald-900/30">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Code Complexity & Optimization Feedback</span>
+                    </div>
+                    <div
+                      className="ai-feedback-prose text-xs leading-relaxed text-gray-300"
+                      dangerouslySetInnerHTML={{
+                        __html: formatAiAnalysisHtml(feedback),
+                      }}
+                    />
+                  </div>
+                )}
 
                 {/* Failed test details */}
                 {runResult.failedTest && (
@@ -329,8 +434,17 @@ function ConsolePanel({
                     </div>
 
                     {explanation && (
-                      <div className="bg-blue-950/20 border border-blue-900/30 rounded-md p-3 text-xs text-gray-300 leading-relaxed whitespace-pre-wrap">
-                        {explanation}
+                      <div className="bg-gradient-to-b from-blue-950/25 to-black/40 border border-blue-900/40 rounded-md p-3.5 text-xs text-gray-200 space-y-2">
+                        <div className="flex items-center space-x-1.5 text-blue-400 font-semibold uppercase tracking-wider text-[11px] pb-1 border-b border-blue-900/30">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>AI Failure Diagnosis & Hints</span>
+                        </div>
+                        <div
+                          className="ai-feedback-prose text-xs leading-relaxed text-gray-300"
+                          dangerouslySetInnerHTML={{
+                            __html: formatAiAnalysisHtml(explanation),
+                          }}
+                        />
                       </div>
                     )}
                   </div>
@@ -405,9 +519,11 @@ export default function Workspace() {
   const [code, setCode] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"testcases" | "result">("testcases");
   const [isRunning, setIsRunning] = useState(false);
-    const [runResult, setRunResult] = useState<SubmitResult | null>(null);
-    const [explanation, setExplanation] = useState<string | null>(null);
+  const [runResult, setRunResult] = useState<SubmitResult | null>(null);
+  const [explanation, setExplanation] = useState<string | null>(null);
   const [isExplaining, setIsExplaining] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [isGettingFeedback, setIsGettingFeedback] = useState(false);
   const [langDropdownOpen, setLangDropdownOpen] = useState(false);
 
   const originalCodeRef = useRef<string>("");
@@ -432,7 +548,8 @@ export default function Workspace() {
     setLanguage(lang);
     setLangDropdownOpen(false);
     setRunResult(null);
-        setExplanation(null);
+    setExplanation(null);
+    setFeedback(null);
   }, []);
 
   const handleResetCode = useCallback(() => {
@@ -449,6 +566,10 @@ export default function Workspace() {
       const sanitizedSignature = currentProblem?.functionSignature
         ? {
             ...currentProblem.functionSignature,
+            parameters: currentProblem.functionSignature.parameters.map((p) => ({
+              ...p,
+              type: sanitizeParameterType(p.type),
+            })),
             returnType: sanitizeReturnType(
               currentProblem.functionSignature.returnType,
               currentProblem.examples
@@ -506,6 +627,7 @@ export default function Workspace() {
     setActiveTab("result");
     setRunResult(null);
     setExplanation(null);
+    setFeedback(null);
 
     const allTests = currentProblem.examples.map((e) => ({
       input: e.input,
@@ -657,6 +779,72 @@ export default function Workspace() {
       setExplanation("Failed to get explanation: " + err.message);
     } finally {
       setIsExplaining(false);
+    }
+  }, [currentProblem, runResult, code, language]);
+
+  // ── AI Optimization & Complexity Feedback ──────────────────────────────────
+
+  const handleFeedback = useCallback(async () => {
+    if (!currentProblem || runResult?.verdict !== "Accepted") return;
+    setIsGettingFeedback(true);
+    setFeedback(null);
+
+    try {
+      const response = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          problem: {
+            title: currentProblem.title,
+            description: currentProblem.description,
+          },
+          userCode: code,
+          language,
+        }),
+      });
+
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        setFeedback(err.error ?? "Failed to generate optimization feedback.");
+        return;
+      }
+
+      const contentType = response.headers.get("content-type") ?? "";
+      if (contentType.includes("text/event-stream") || contentType.includes("text/plain")) {
+        const reader = response.body?.getReader();
+        const decoder = new TextDecoder();
+        let result = "";
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = decoder.decode(value);
+            for (const line of chunk.split("\n")) {
+              if (line.startsWith("data: ")) {
+                const data = line.slice(6).trim();
+                if (data === "[DONE]") break;
+                try {
+                  const parsed = JSON.parse(data);
+                  if (parsed.text) result += parsed.text;
+                  else if (typeof parsed === "string") result += parsed;
+                } catch {
+                  result += data;
+                }
+              } else if (!line.startsWith(":") && line.trim()) {
+                result += line;
+              }
+            }
+          }
+          setFeedback(result.trim() || "No feedback generated.");
+        }
+      } else {
+        const data = await response.json();
+        setFeedback(data.feedback ?? data.response ?? "No feedback generated.");
+      }
+    } catch (err: any) {
+      setFeedback("Failed to get optimization feedback: " + err.message);
+    } finally {
+      setIsGettingFeedback(false);
     }
   }, [currentProblem, runResult, code, language]);
 
@@ -821,6 +1009,9 @@ export default function Workspace() {
                   onExplain={handleExplain}
                   explanation={explanation}
                   isExplaining={isExplaining}
+                  onFeedback={handleFeedback}
+                  feedback={feedback}
+                  isGettingFeedback={isGettingFeedback}
                 />
               </Panel>
 
