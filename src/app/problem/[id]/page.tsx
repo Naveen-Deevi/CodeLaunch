@@ -192,66 +192,122 @@ function markdownToHtml(md: string): string {
 function formatAiAnalysisHtml(raw: string): string {
   if (!raw) return "";
 
-  // 1. Break up run-on headings & numbered lists if glued to previous sentences
-  let text = raw
-    .replace(/([.!?])\s*(\d+\.\s+\*\*)/g, "$1\n\n$2")
-    .replace(/([.!?])\s*([0-9]+\.\s+[A-Za-z])/g, "$1\n\n$2")
-    .replace(/([.!?])\s*-\s*\*\*/g, "$1\n\n- **")
-    .replace(/:\s*-\s*\*\*/g, ":\n\n- **")
-    .replace(/(\*\*:\s*)-\s*\*\*/g, "$1\n\n- **")
-    .replace(/(\*\*)\s+-\s+\*\*/g, "$1\n\n- **")
-    .replace(/([.!?])\s*(###?\s+)/g, "$1\n\n$2");
+  let text = raw;
 
-  // 2. Escape HTML
+  // ── STEP 1: Aggressive pre-splitting for run-on model output ───────────────
+  // The fine-tuned model often returns everything on one line, e.g.:
+  //   "1. **Complexity Analysis**: ... 2. **Optimization**: ..."
+  // Split before numbered section markers (even mid-sentence)
+  text = text.replace(/\s+(\d+\.\s+\*\*[A-Z])/g, "\n\n$1");
+  // Split before ### headings
+  text = text.replace(/\s+(###?\s+)/g, "\n\n$1");
+  // Split before "- **" bullet items (inline bullets)
+  text = text.replace(/\.\s+-\s+\*\*/g, ".\n- **");
+  text = text.replace(/\)\s+-\s+\*\*/g, ")\n- **");
+  text = text.replace(/:\s+-\s+\*\*/g, ":\n- **");
+  // Split consecutive inline bullets: "- **X**: ... - **Y**:"
+  text = text.replace(/([^-])\s+-\s+\*\*/g, "$1\n- **");
+  // Break after long sentences before next dash-bullet (fallback)
+  text = text.replace(/([.!?])\s+-\s+/g, "$1\n- ");
+  // "Return Type**:" variants followed by content
+  text = text.replace(/(\*\*[^*]+\*\*:)\s+([A-Z])/g, "$1 $2");
+
+  // ── STEP 2: Escape HTML ────────────────────────────────────────────────────
+  // (after split, before anything that emits HTML tags)
   text = text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 
-  // 3. Fenced code blocks
-  text = text.replace(/```([\w]*)\n([\s\S]*?)```/g, (_, __, code) => {
-    return `<div class="my-2 rounded bg-black/60 border border-white/10 p-2.5 font-mono text-[11px] text-blue-200 overflow-x-auto whitespace-pre"><pre><code>${code.trim()}</code></pre></div>`;
-  });
+  // ── STEP 3: Fenced code blocks ─────────────────────────────────────────────
+  text = text.replace(/```([\w]*)\n([\s\S]*?)```/g, (_m, _lang, code) =>
+    `<div class="my-2 rounded bg-black/60 border border-white/10 p-2.5 font-mono text-[11px] text-blue-200 overflow-x-auto whitespace-pre"><pre><code>${code.trim()}</code></pre></div>`
+  );
 
-  // 4. Inline code
-  text = text.replace(/`([^`]+)`/g, "<code class=\"px-1.5 py-0.5 rounded bg-white/10 text-emerald-300 font-mono text-[11px]\">$1</code>");
+  // ── STEP 4: Inline code ────────────────────────────────────────────────────
+  text = text.replace(
+    /`([^`]+)`/g,
+    `<code class="px-1.5 py-0.5 rounded bg-white/10 text-emerald-300 font-mono text-[11px]">$1</code>`
+  );
 
-  // 5. Headings
-  text = text.replace(/^###\s*(.+)$/gm, "<div class=\"text-xs font-bold text-emerald-400 mt-3 mb-1 uppercase tracking-wider\">$1</div>");
-  text = text.replace(/^##\s*(.+)$/gm, "<div class=\"text-xs font-bold text-white mt-3 mb-1 uppercase tracking-wider\">$1</div>");
+  // ── STEP 5: Headings (### / ##) ────────────────────────────────────────────
+  text = text.replace(
+    /^###\s*(.+)$/gm,
+    `<div class="text-xs font-bold text-emerald-400 mt-4 mb-1.5 uppercase tracking-wider border-b border-emerald-500/20 pb-0.5">$1</div>`
+  );
+  text = text.replace(
+    /^##\s*(.+)$/gm,
+    `<div class="text-xs font-bold text-white mt-3 mb-1 uppercase tracking-wider">$1</div>`
+  );
 
-  // 6. Bold items
-  text = text.replace(/\*\*(.+?)\*\*/g, "<strong class=\"text-white font-semibold\">$1</strong>");
+  // ── STEP 6: Bold ──────────────────────────────────────────────────────────
+  text = text.replace(
+    /\*\*(.+?)\*\*/g,
+    `<strong class="text-white font-semibold">$1</strong>`
+  );
 
-  // 7. Split into blocks and render lists & paragraphs cleanly
+  // ── STEP 7: Render blocks ─────────────────────────────────────────────────
   const blocks = text.split(/\n{2,}/);
   const htmlBlocks = blocks.map((block) => {
     const trimmed = block.trim();
     if (!trimmed) return "";
-    if (trimmed.startsWith("<div class=\"my-2 rounded") || trimmed.startsWith("<div class=\"text-xs font-bold")) {
-      return trimmed;
-    }
 
-    // Bullet list block
+    // Already-rendered HTML divs (code blocks, headings)
+    if (trimmed.startsWith("<div ")) return trimmed;
+
+    // Single-line bullet (might still be "- item" after pre-split)
     if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      const items = trimmed.split(/\n[-*]\s+/).filter(Boolean);
-      return `<ul class="space-y-1.5 my-1.5 ml-1">${items
-        .map((it) => `<li class="flex items-start space-x-2 text-gray-300"><span class="text-emerald-400 shrink-0 mt-0.5">•</span><span>${it.replace(/^[-*]\s+/, "")}</span></li>`)
+      // Could be a multi-line bullet block separated by \n (single \n)
+      const lines = trimmed.split(/\n/);
+      const items: string[] = [];
+      let current = "";
+      for (const line of lines) {
+        if (/^[-*]\s+/.test(line)) {
+          if (current) items.push(current);
+          current = line.replace(/^[-*]\s+/, "");
+        } else {
+          current += " " + line;
+        }
+      }
+      if (current) items.push(current);
+      return `<ul class="space-y-1.5 my-2 ml-1">${items
+        .map(
+          (it) =>
+            `<li class="flex items-start gap-2 text-gray-300 leading-relaxed"><span class="text-emerald-400 shrink-0 mt-1 text-[10px]">▸</span><span>${it.trim()}</span></li>`
+        )
         .join("")}</ul>`;
     }
 
-    // Numbered item block (e.g. 1. **Title**: ...)
+    // Numbered section (e.g. "1. **Complexity Analysis**: ...")
     if (/^\d+\.\s+/.test(trimmed)) {
-      return `<div class="my-2 p-2.5 rounded bg-white/[0.03] border border-white/5 space-y-1">${trimmed.replace(
-        /^(\d+\.\s+)/,
-        "<span class=\"inline-block px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold mr-1.5\">$1</span>"
-      )}</div>`;
+      const numMatch = trimmed.match(/^(\d+)\.\s+/);
+      const num = numMatch ? numMatch[1] : "";
+      const rest = trimmed.replace(/^\d+\.\s+/, "");
+      // Check if body has inline sub-bullets: split on \n- 
+      const subLines = rest.split(/\n-\s+/);
+      let inner = `<div class="text-gray-200 text-xs leading-relaxed">${subLines[0]}</div>`;
+      if (subLines.length > 1) {
+        inner += `<ul class="mt-1.5 space-y-1 ml-1">${subLines
+          .slice(1)
+          .map(
+            (sl) =>
+              `<li class="flex items-start gap-2 text-gray-300 text-xs leading-relaxed"><span class="text-emerald-400 shrink-0 mt-0.5 text-[10px]">▸</span><span>${sl.trim()}</span></li>`
+          )
+          .join("")}</ul>`;
+      }
+      return `<div class="my-2.5 p-3 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+        <div class="flex items-center gap-2 mb-1.5">
+          <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500/25 text-emerald-300 text-[10px] font-bold shrink-0">${num}</span>
+          <div class="flex-1">${inner}</div>
+        </div>
+      </div>`;
     }
 
-    return `<p class="my-1.5 leading-relaxed text-gray-300">${trimmed.replace(/\n/g, "<br/>")}</p>`;
+    // Fallback: paragraph
+    return `<p class="my-1.5 leading-relaxed text-gray-300 text-xs">${trimmed.replace(/\n/g, "<br/>")}</p>`;
   });
 
-  return htmlBlocks.join("");
+  return `<div class="space-y-0.5">${htmlBlocks.filter(Boolean).join("")}</div>`;
 }
 
 // ─── Console / Results Panel ──────────────────────────────────────────────────

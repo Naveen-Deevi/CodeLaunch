@@ -50,12 +50,13 @@ Actual Output: ${failedTest.actualOutput ?? "N/A"}`
 
 ${error ? `Compiler/Runtime Error:\n${error}` : ""}
 
-Instructions:
-Format with clear markdown bullet points and spacing. Never write run-on single-line paragraphs.
-- **Why it failed**: Explain the root cause in 1-2 clear sentences.
+IMPORTANT: Use ONLY this exact format. Each bullet MUST be on its own line. Do NOT merge into one paragraph.
+
+- **Why it failed**: Explain the root cause in 1-2 sentences.
 - **Where to look**: Point to the specific logic or variable causing the failure.
-- **Hint**: Suggest what edge-case or invariant the student should think about (do NOT give the code fix).
-Keep the response structured and under 200 words.`;
+- **Hint**: Suggest what edge-case or invariant to think about (do NOT give the code fix).
+
+Keep each bullet short. Total response under 150 words.`;
 
     const finetunedUrl = process.env.FINETUNED_MODEL_URL || "http://127.0.0.1:11435/api/generate";
 

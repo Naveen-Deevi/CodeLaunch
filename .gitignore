@@ -43,3 +43,6 @@ next-env.d.ts
 # scratch / test scripts
 test-*
 rename.js
+
+# ML models (large weights)
+/model/

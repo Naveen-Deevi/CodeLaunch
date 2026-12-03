@@ -5,6 +5,22 @@ import path from "path";
 import os from "os";
 import crypto from "crypto";
 
+// ─── Docker sandbox image name ────────────────────────────────────────────────
+const SANDBOX_IMAGE = "codelaunch-sandbox:latest";
+
+// Check once at startup whether Docker is available
+let dockerAvailable: boolean | null = null;
+async function isDockerAvailable(): Promise<boolean> {
+  if (dockerAvailable !== null) return dockerAvailable;
+  return new Promise((resolve) => {
+    exec("docker image inspect " + SANDBOX_IMAGE + " --format OK", (err) => {
+      dockerAvailable = !err;
+      resolve(dockerAvailable);
+    });
+  });
+}
+
+// ─── Exec helper (plain subprocess) ──────────────────────────────────────────
 const execPromise = (cmd: string, input: string, timeout = 8000) =>
   new Promise<{ stdout: string; stderr: string; exitCode: number; time: number }>(
     (resolve) => {
@@ -23,6 +39,44 @@ const execPromise = (cmd: string, input: string, timeout = 8000) =>
       }
     }
   );
+
+// ─── Docker exec helper ───────────────────────────────────────────────────────
+// Runs a command inside the sandbox image with strict resource limits.
+// The host workDir is bind-mounted read-only; the container writes nothing back.
+function dockerExecPromise(
+  workDir: string,
+  innerCmd: string,
+  input: string,
+  timeout = 10000
+): Promise<{ stdout: string; stderr: string; exitCode: number; time: number }> {
+  // --rm           : remove container after exit
+  // --network none : no internet access
+  // --memory 256m  : max 256 MB RAM
+  // --cpus 0.5     : half a CPU core
+  // --pids-limit 64: prevent fork bombs
+  // --read-only    : container fs read-only (except /tmp)
+  // --tmpfs /tmp   : writable tmp inside container
+  // -v workDir:/sandbox:ro  : user code mounted read-only
+  // -w /sandbox    : working directory inside container
+  // --user 1001    : run as non-root sandbox user
+  const dockerCmd = [
+    "docker run --rm",
+    "--network none",
+    "--memory 256m",
+    "--cpus 0.5",
+    "--pids-limit 64",
+    "--read-only",
+    "--tmpfs /tmp:rw,size=64m",
+    `-v "${workDir}:/sandbox:ro"`,
+    "-w /sandbox",
+    "--user 1001",
+    SANDBOX_IMAGE,
+    "sh -c",
+    `'${innerCmd}'`,
+  ].join(" ");
+
+  return execPromise(dockerCmd, input, timeout);
+}
 
 // ─── Python wrapper ───────────────────────────────────────────────────────────
 
@@ -269,34 +323,108 @@ export async function POST(req: Request) {
     await fs.mkdir(workDir, { recursive: true });
 
     let finalCode = code;
-    let cmd = "";
-    let compileCmd = "";
     let filename = "";
 
     if (language === "python") {
       filename = "solution.py";
       finalCode = wrapCode ? buildPythonCode(code, stdin) : code;
-      cmd = `python3 ${path.join(workDir, filename)}`;
     } else if (language === "java") {
-      // Must figure out the class names in the file
-      // We use _Main as the main class, Solution stays as Solution
       filename = "Solution.java";
       finalCode = wrapCode ? buildJavaCode(code, functionSignature) : code;
-      compileCmd = `javac ${path.join(workDir, filename)} -d ${workDir}`;
-      cmd = `java -cp ${workDir} _Main`;
     } else if (language === "c") {
       filename = "solution.c";
       finalCode = wrapCode ? buildCCode(code, functionSignature) : code;
-      const outBin = path.join(workDir, "solution_out");
-      compileCmd = `gcc ${path.join(workDir, filename)} -o ${outBin} -lm`;
-      cmd = outBin;
     } else {
       return NextResponse.json({ error: `Language '${language}' is not supported.` }, { status: 400 });
     }
 
     await fs.writeFile(path.join(workDir, filename), finalCode, "utf8");
 
-    // Compile step (Java / C)
+    const useDocker = await isDockerAvailable();
+
+    // ── Docker path ──────────────────────────────────────────────────────────
+    if (useDocker) {
+      let compileInner = "";
+      let runInner = "";
+
+      if (language === "java") {
+        // Copy to writable /tmp inside container, compile, run
+        compileInner = `cp /sandbox/Solution.java /tmp/ && javac /tmp/Solution.java -d /tmp`;
+        runInner = `java -cp /tmp _Main`;
+      } else if (language === "python") {
+        runInner = `python3 /sandbox/solution.py`;
+      } else if (language === "c") {
+        compileInner = `cp /sandbox/solution.c /tmp/ && gcc /tmp/solution.c -o /tmp/solution_out -lm`;
+        runInner = `/tmp/solution_out`;
+      }
+
+      // Compile step (Java / C)
+      if (compileInner) {
+        const compileResult = await dockerExecPromise(workDir, compileInner, "", 20000);
+        if (compileResult.exitCode !== 0 || compileResult.stderr.trim()) {
+          return NextResponse.json({
+            stdout: "",
+            stderr: "",
+            compile_output: compileResult.stderr || compileResult.stdout,
+            time: compileResult.time.toFixed(3),
+            memory: 0,
+            status: { id: 6, description: "Compilation Error" },
+          });
+        }
+
+        // Run step (compile succeeded — reuse same container call with both steps chained)
+        const runResult = await dockerExecPromise(
+          workDir,
+          `${compileInner} && ${runInner}`,
+          stdin || "",
+          12000
+        );
+
+        return NextResponse.json({
+          stdout: runResult.stdout.trim(),
+          stderr: runResult.stderr.trim(),
+          compile_output: "",
+          time: runResult.time.toFixed(3),
+          memory: 0,
+          status: {
+            id: runResult.stderr.trim() || runResult.exitCode !== 0 ? 11 : 3,
+            description: runResult.stderr.trim() || runResult.exitCode !== 0 ? "Runtime Error" : "Accepted",
+          },
+          sandbox: "docker",
+        });
+      }
+
+      // Python (no compile step)
+      const runResult = await dockerExecPromise(workDir, runInner, stdin || "", 10000);
+      return NextResponse.json({
+        stdout: runResult.stdout.trim(),
+        stderr: runResult.stderr.trim(),
+        compile_output: "",
+        time: runResult.time.toFixed(3),
+        memory: 0,
+        status: {
+          id: runResult.stderr.trim() || runResult.exitCode !== 0 ? 11 : 3,
+          description: runResult.stderr.trim() || runResult.exitCode !== 0 ? "Runtime Error" : "Accepted",
+        },
+        sandbox: "docker",
+      });
+    }
+
+    // ── Fallback: plain subprocess (no Docker) ───────────────────────────────
+    let cmd = "";
+    let compileCmd = "";
+
+    if (language === "python") {
+      cmd = `python3 ${path.join(workDir, filename)}`;
+    } else if (language === "java") {
+      compileCmd = `javac ${path.join(workDir, filename)} -d ${workDir}`;
+      cmd = `java -cp ${workDir} _Main`;
+    } else if (language === "c") {
+      const outBin = path.join(workDir, "solution_out");
+      compileCmd = `gcc ${path.join(workDir, filename)} -o ${outBin} -lm`;
+      cmd = outBin;
+    }
+
     if (compileCmd) {
       const compileResult = await execPromise(compileCmd, "", 15000);
       if (compileResult.exitCode !== 0 || compileResult.stderr) {
@@ -311,9 +439,7 @@ export async function POST(req: Request) {
       }
     }
 
-    // Run step
     const runResult = await execPromise(cmd, stdin || "", 8000);
-
     return NextResponse.json({
       stdout: runResult.stdout.trim(),
       stderr: runResult.stderr.trim(),
@@ -324,10 +450,11 @@ export async function POST(req: Request) {
         id: runResult.stderr.trim() || runResult.exitCode !== 0 ? 11 : 3,
         description: runResult.stderr.trim() || runResult.exitCode !== 0 ? "Runtime Error" : "Accepted",
       },
+      sandbox: "subprocess",
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error("Execute API Error:", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
   } finally {
     fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }

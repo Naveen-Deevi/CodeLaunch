@@ -35,21 +35,21 @@ Student's Solution:
 ${userCode}
 \`\`\`
 
-Instructions:
-Format your response with clear markdown headings and bullet points. Never write run-on single-line paragraphs. Use this exact structure:
+IMPORTANT: Use ONLY this exact format with newlines between every section and bullet. Each section and bullet MUST be on its own line. Do NOT merge multiple points into one paragraph.
 
 ### 1. Complexity Analysis
-- **Time Complexity**: O(...) — explanation
-- **Space Complexity**: O(...) — explanation
+- **Time Complexity**: O(...) — explanation here
+- **Space Complexity**: O(...) — explanation here
 
 ### 2. Optimization Potential
-Explain whether and how it can be improved, or if it is already optimal.
+- Whether the solution is already optimal or can be improved
+- Specific alternative approach if applicable
 
 ### 3. Best Practices & Code Quality
-- Tip 1
-- Tip 2
+- Tip 1 about code style or correctness
+- Tip 2 about edge cases or naming
 
-Keep the response cleanly spaced, structured, and under 250 words.`;
+Keep each bullet short (1 sentence). Total response under 200 words.`;
 
     const finetunedUrl = process.env.FINETUNED_MODEL_URL || "http://127.0.0.1:11435/api/generate";
 
